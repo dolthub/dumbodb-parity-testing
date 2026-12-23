@@ -576,6 +576,55 @@ func TestClustered_ExplainShapes(t *testing.T) {
 	}
 }
 
+// TestClustered_SparseIn: MongoDB scans from an _id $in's least value to its
+// greatest. DumboDB deliberately seeks each value when they are far apart
+// (dolthub/dumbodb#369), and both return the same documents in _id order.
+func TestClustered_SparseIn(t *testing.T) {
+	filter := bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: bson.A{int32(190), int32(3), int64(3), 50.5, 100.0}}}}}
+	expectDocs := func(want int) func(*testing.T, interface{}, error) {
+		return func(t *testing.T, res interface{}, err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stats, _ := lookup(res.(bson.D), "executionStats")
+			statsDoc, _ := asDoc(stats)
+			for _, e := range []bson.E{{Key: "nReturned", Value: 3}, {Key: "totalDocsExamined", Value: want}} {
+				if got, _ := lookup(statsDoc, e.Key); fmt.Sprint(got) != fmt.Sprint(e.Value) {
+					t.Errorf("%s = %v, want %v", e.Key, got, e.Value)
+				}
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		dir  int32
+	}{
+		{"ascending", 1},
+		{"descending", -1},
+	} {
+		sort := bson.D{{Key: "_id", Value: tc.dir}}
+		t.Run(tc.name, func(t *testing.T) {
+			harness.PairTest(t, harness.TestCase{
+				Name:      "Clustered_SparseIn_find_" + tc.name,
+				Support:   harness.DumboDBFull,
+				Clustered: true,
+				Setup:     cluInsertIDs(cluIntIDs(200)),
+				Run:       cluFindDocs(filter, options.Find().SetSort(sort)),
+			})
+			harness.PairTest(t, harness.TestCase{
+				Name:        "Clustered_SparseIn_explain_" + tc.name,
+				Support:     harness.DumboDBDeviates,
+				Clustered:   true,
+				Setup:       cluInsertIDs(cluIntIDs(200)),
+				Run:         cluExplain(cluFindCmd(filter, bson.E{Key: "sort", Value: sort}), "executionStats"),
+				MongoExpect: expectDocs(189),
+				DumboExpect: expectDocs(3),
+			})
+		})
+	}
+}
+
 // TestClustered_ExplainBrackets covers where a clustered scan of an _id range
 // starts and stops among _ids of other types, and how it competes with a
 // secondary index.
