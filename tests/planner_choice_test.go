@@ -290,6 +290,109 @@ func TestCount_BoundsOfTwoTypes(t *testing.T) {
 	}
 }
 
+// TestMinMaxKeyBesideEquality: every value is above MinKey and below MaxKey, so
+// those bounds leave an equality on the same field its matches, wherever the
+// filter writes them.
+func TestMinMaxKeyBesideEquality(t *testing.T) {
+	setup := func(ctx context.Context, col *mongo.Collection) error {
+		var docs []interface{}
+		for i := int32(0); i < 10; i++ {
+			docs = append(docs, bson.D{{Key: "_id", Value: i}, {Key: "b", Value: i % 5}})
+		}
+		docs = append(docs, bson.D{{Key: "_id", Value: int32(10)}}, bson.D{{Key: "_id", Value: int32(11)}, {Key: "b", Value: "x"}},
+			bson.D{{Key: "_id", Value: int32(12)}, {Key: "b", Value: primitive.MinKey{}}}, bson.D{{Key: "_id", Value: int32(13)}, {Key: "b", Value: primitive.MaxKey{}}})
+		if _, err := col.InsertMany(ctx, docs); err != nil {
+			return err
+		}
+		return createIndex(ctx, col, bson.D{{Key: "b", Value: 1}})
+	}
+	for _, op := range []string{"$gt", "$gte", "$lt", "$lte"} {
+		for key, operand := range map[string]interface{}{"MinKey": primitive.MinKey{}, "MaxKey": primitive.MaxKey{}} {
+			bound := bson.D{plannerOps("b", bson.E{Key: op, Value: operand})}
+			for form, filter := range map[string]bson.D{
+				"one_document":  {plannerOps("b", bson.E{Key: op, Value: operand}, bson.E{Key: "$eq", Value: 2})},
+				"and":           {{Key: "$and", Value: bson.A{bound, plannerEq("b", 2)}}},
+				"and_string":    {{Key: "$and", Value: bson.A{bound, bson.D{{Key: "b", Value: "x"}}}}},
+				"one_branch_or": {{Key: "b", Value: 2}, plannerOr(bound)},
+			} {
+				name := key + "_" + op[1:] + "_" + form
+				t.Run(name, func(t *testing.T) {
+					harness.PairTest(t, harness.TestCase{
+						Name:      "MinMaxKeyBesideEquality_" + name,
+						Support:   harness.DumboDBFull,
+						Clustered: true,
+						Setup:     setup,
+						Run: func(ctx context.Context, col *mongo.Collection) (interface{}, error) {
+							docs, err := cluFindDocs(filter, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}))(ctx, col)
+							if err != nil {
+								return nil, err
+							}
+							n, err := col.CountDocuments(ctx, filter)
+							if err != nil {
+								return nil, err
+							}
+							updated, err := col.UpdateMany(ctx, filter, bson.D{{Key: "$set", Value: bson.D{{Key: "x", Value: 1}}}})
+							if err != nil {
+								return nil, err
+							}
+							deleted, err := col.DeleteMany(ctx, filter)
+							if err != nil {
+								return nil, err
+							}
+							return bson.D{{Key: "docs", Value: docs}, {Key: "count", Value: n},
+								{Key: "updated", Value: updated.ModifiedCount}, {Key: "deleted", Value: deleted.DeletedCount}}, nil
+						},
+					})
+				})
+			}
+		}
+	}
+}
+
+// TestDistinct_CompoundIndexKey: a distinct is answered from the keys of a
+// compound index that holds its key after others.
+func TestDistinct_CompoundIndexKey(t *testing.T) {
+	setup := func(ctx context.Context, col *mongo.Collection) error {
+		var docs []interface{}
+		for i := int32(0); i < 60; i++ {
+			docs = append(docs, bson.D{{Key: "_id", Value: i}, {Key: "a", Value: i % 6}, {Key: "e", Value: i % 2}, {Key: "f", Value: i % 5}})
+		}
+		if _, err := col.InsertMany(ctx, docs); err != nil {
+			return err
+		}
+		return createIndex(ctx, col, bson.D{{Key: "a", Value: 1}, {Key: "e", Value: 1}})
+	}
+	for _, tc := range []struct {
+		name, key string
+		filter    bson.D
+	}{
+		{"after_an_equality", "e", plannerEq("a", 1)},
+		{"after_no_match", "e", plannerEq("a", 77)},
+		{"both_keys_filtered", "e", bson.D{{Key: "a", Value: 1}, plannerOps("e", bson.E{Key: "$gte", Value: 0})}},
+		{"leading_key", "a", bson.D{{Key: "a", Value: 1}, plannerOps("e", bson.E{Key: "$gte", Value: 0})}},
+		{"filter_outside_the_index", "e", bson.D{{Key: "a", Value: 1}, {Key: "f", Value: 1}}},
+		{"key_outside_the_index", "f", plannerEq("a", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness.PairTest(t, harness.TestCase{
+				Name:      "Distinct_CompoundIndexKey_" + tc.name,
+				Support:   harness.DumboDBFull,
+				Clustered: true,
+				Setup:     setup,
+				Run: func(ctx context.Context, col *mongo.Collection) (interface{}, error) {
+					cmd := bson.D{{Key: "distinct", Value: col.Name()}, {Key: "key", Value: tc.key}, {Key: "query", Value: tc.filter}}
+					doc, err := explainRunExplain(ctx, col, cmd, "queryPlanner")
+					if err != nil {
+						return nil, err
+					}
+					values, err := col.Distinct(ctx, tc.key, tc.filter)
+					return bson.D{{Key: "plan", Value: explainExtractCritical(doc)}, {Key: "values", Value: values}}, err
+				},
+			})
+		})
+	}
+}
+
 // TestPlannerChoice_ExprError: with several indexes to choose from, a $expr
 // that fails on a document any of them reads fails the command, though the
 // index that would serve it reads none.
