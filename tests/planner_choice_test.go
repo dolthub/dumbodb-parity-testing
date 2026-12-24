@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"sort"
 	"testing"
+	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -529,6 +530,178 @@ func TestPlannerChoice_CompoundAfterMinKey(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+// plannerCounts returns the ids filter finds, sorted, and what both ways of counting
+// give, which a covered plan can make differ from the find.
+func plannerCounts(ctx context.Context, col *mongo.Collection, filter bson.D) (interface{}, error) {
+	cur, err := col.Find(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	var found []struct {
+		ID int32 `bson:"_id"`
+	}
+	if err := cur.All(ctx, &found); err != nil {
+		return nil, err
+	}
+	ids := make([]int, len(found))
+	for i, d := range found {
+		ids[i] = int(d.ID)
+	}
+	sort.Ints(ids)
+	documents, err := col.CountDocuments(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	var count struct{ N int64 }
+	if err := col.Database().RunCommand(ctx, bson.D{{Key: "count", Value: col.Name()}, {Key: "query", Value: filter}}).Decode(&count); err != nil {
+		return nil, err
+	}
+	return bson.D{{Key: "find", Value: ids}, {Key: "countDocuments", Value: documents}, {Key: "count", Value: count.N}}, nil
+}
+
+// TestPlannerChoice_BesideSparse: whether the sparse index on a wins under a
+// MinKey bound decides which documents are returned, so it matters which
+// conditions bound the plain index, and which its keys answer alone.
+func TestPlannerChoice_BesideSparse(t *testing.T) {
+	x := bson.D{{Key: "x", Value: 1}}
+	setup := func(plain bson.D, e, f func(i int32) interface{}) func(context.Context, *mongo.Collection) error {
+		return func(ctx context.Context, col *mongo.Collection) error {
+			var docs []interface{}
+			for i := int32(0); i < 300; i++ {
+				d := bson.D{{Key: "_id", Value: i}, {Key: "e", Value: e(i)}, {Key: "f", Value: f(i)}}
+				if i%5 != 0 {
+					d = append(d, bson.E{Key: "a", Value: i})
+				}
+				docs = append(docs, d)
+			}
+			return plannerIndexes(ctx, col, docs, bson.D{{Key: "a", Value: 1}}, plain)
+		}
+	}
+	id := func(i int32) interface{} { return i }
+	mod7 := func(i int32) interface{} { return i % 7 }
+	lastArray := func(i int32) interface{} {
+		if i == 299 {
+			return bson.A{1, 2}
+		}
+		return i
+	}
+	someNull := func(i int32) interface{} {
+		if i%4 == 0 {
+			return nil
+		}
+		return i % 7
+	}
+	someDocuments := func(i int32) interface{} {
+		if i < 100 {
+			return x
+		}
+		return i
+	}
+	someArrays := func(i int32) interface{} {
+		if i%3 == 0 {
+			return bson.A{i % 11, i % 7}
+		}
+		return i % 11
+	}
+	aef := bson.D{{Key: "a", Value: 1}, {Key: "e", Value: 1}, {Key: "f", Value: 1}}
+	ae := bson.D{{Key: "a", Value: -1}, {Key: "e", Value: 1}}
+	e := bson.D{{Key: "e", Value: 1}}
+	six, _ := primitive.ParseDecimal128("6.0")
+	op := func(name string, v interface{}) bson.E { return bson.E{Key: name, Value: v} }
+	for _, tc := range []struct {
+		name      string
+		plain     bson.D
+		e, f      func(i int32) interface{}
+		condition interface{}
+	}{
+		{"covered_other_field_multikey", aef, mod7, lastArray, bson.D{op("$gte", 0)}},
+		{"covered", aef, mod7, id, bson.D{op("$gte", 0)}},
+		{"covered_nin_null", ae, someNull, id, bson.D{op("$nin", bson.A{2, nil})}},
+		{"covered_ne_null", ae, someNull, id, bson.D{op("$ne", nil)}},
+		{"covered_null", ae, someNull, id, nil},
+		{"covered_mod", aef, mod7, lastArray, bson.D{op("$mod", bson.A{2, 1})}},
+		{"covered_multikey_ne", ae, someArrays, id, bson.D{op("$ne", 3)}},
+		{"ne_document", e, someDocuments, id, bson.D{op("$ne", x)}},
+		{"nin_document", e, someDocuments, id, bson.D{op("$nin", bson.A{x, 200})}},
+		{"not_document", e, someDocuments, id, bson.D{op("$not", bson.D{op("$eq", x)})}},
+		{"not_gt_document", e, someDocuments, id, bson.D{op("$not", bson.D{op("$gte", x)})}},
+		{"later_ne_document", ae, someDocuments, id, bson.D{op("$ne", x)}},
+		{"later_nin_document", ae, someDocuments, id, bson.D{op("$nin", bson.A{x, 200})}},
+		{"later_not_in_document", ae, someDocuments, id, bson.D{op("$not", bson.D{op("$in", bson.A{x, nil})})}},
+		{"document", e, someDocuments, id, x},
+		{"type_object", e, someDocuments, id, bson.D{op("$type", "object")}},
+		{"not_decimal_range", e, mod7, id, bson.D{op("$not", bson.D{op("$lt", six)})}},
+		{"array_range", e, someArrays, id, bson.D{op("$gt", bson.A{9, 1})}},
+		{"exists_and_ne", e, someArrays, id, bson.D{op("$exists", true), op("$ne", 2)}},
+		{"in_one_and_exists", e, someArrays, id, bson.D{op("$in", bson.A{4}), op("$exists", true)}},
+		{"type_and_ne", e, someArrays, id, bson.D{op("$ne", 0), op("$type", "number")}},
+		{"not_exists_and_ne", ae, someNull, id, bson.D{op("$exists", false), op("$ne", 2)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filter := bson.D{plannerOps("a", op("$gte", primitive.MinKey{})), {Key: "e", Value: tc.condition}}
+			harness.PairTest(t, harness.TestCase{
+				Name:      "PlannerChoice_BesideSparse_" + tc.name,
+				Support:   harness.DumboDBFull,
+				Clustered: true,
+				Setup:     setup(tc.plain, tc.e, tc.f),
+				Run: func(ctx context.Context, col *mongo.Collection) (interface{}, error) {
+					return plannerCounts(ctx, col, filter)
+				},
+			})
+		})
+	}
+	for name, v := range map[string]interface{}{"document": x, "decimal": six, "array": bson.A{1, 2}, "number": 150} {
+		t.Run("or_"+name, func(t *testing.T) {
+			filter := bson.D{plannerOr(bson.D{plannerOps("a", op("$gte", primitive.MinKey{})), plannerOps("f", op("$lt", 290))}, bson.D{{Key: "e", Value: v}})}
+			harness.PairTest(t, harness.TestCase{
+				Name:      "PlannerChoice_BesideSparse_or_" + name,
+				Support:   harness.DumboDBFull,
+				Clustered: true,
+				Setup:     setup(bson.D{{Key: "e", Value: 1}, {Key: "f", Value: 1}}, someDocuments, id),
+				Run: func(ctx context.Context, col *mongo.Collection) (interface{}, error) {
+					return plannerCounts(ctx, col, filter)
+				},
+			})
+		})
+	}
+}
+
+// TestPlannerChoice_LongNin: planning a $nin of many values takes no time to
+// notice.
+func TestPlannerChoice_LongNin(t *testing.T) {
+	values := make(bson.A, 40_000)
+	for i := range values {
+		values[i] = int32(2 * i)
+	}
+	min := plannerOps("a", bson.E{Key: "$gte", Value: primitive.MinKey{}})
+	failing := bson.E{Key: "$expr", Value: bson.D{{Key: "$lt", Value: bson.A{bson.D{{Key: "$add", Value: bson.A{"$e", 0}}}, 9}}}}
+	for name, filter := range map[string]bson.D{
+		"min_key":   {min, plannerOps("e", bson.E{Key: "$nin", Value: values})},
+		"beside_in": {min, plannerOps("e", bson.E{Key: "$in", Value: append(bson.A{1, 3}, values...)}, bson.E{Key: "$nin", Value: values})},
+		"expr":      {failing, plannerOps("e", bson.E{Key: "$nin", Value: values})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			harness.PairTest(t, harness.TestCase{
+				Name:      "PlannerChoice_LongNin_" + name,
+				Support:   harness.DumboDBFull,
+				Clustered: true,
+				Setup: func(ctx context.Context, col *mongo.Collection) error {
+					var docs []interface{}
+					for i := int32(0); i < 500; i++ {
+						d := bson.D{{Key: "_id", Value: i}, {Key: "e", Value: i}}
+						if i%4 != 0 {
+							d = append(d, bson.E{Key: "a", Value: i})
+						}
+						docs = append(docs, d)
+					}
+					return plannerIndexes(ctx, col, docs, bson.D{{Key: "a", Value: 1}}, bson.D{{Key: "e", Value: 1}})
+				},
+				Run: cluFindDocs(filter, options.Find().SetMaxTime(5*time.Second)),
+			})
+		})
 	}
 }
 
