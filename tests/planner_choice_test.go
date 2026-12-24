@@ -17,6 +17,7 @@ package tests
 import (
 	"context"
 	"fmt"
+	"sort"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/bson"
@@ -346,6 +347,270 @@ func TestMinMaxKeyBesideEquality(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// plannerReads returns what find, count, delete and explain give for filter.
+func plannerReads(ctx context.Context, col *mongo.Collection, filter bson.D) (interface{}, error) {
+	docs, err := cluFindDocs(filter, options.Find().SetSort(bson.D{{Key: "z", Value: 1}, {Key: "_id", Value: 1}}).SetProjection(bson.D{{Key: "_id", Value: 1}}))(ctx, col)
+	if err != nil {
+		return nil, err
+	}
+	unsorted, err := col.Find(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	found := 0
+	for unsorted.Next(ctx) {
+		found++
+	}
+	if err := unsorted.Err(); err != nil {
+		return nil, err
+	}
+	n, err := col.CountDocuments(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	doc, err := explainRunExplain(ctx, col, bson.D{{Key: "find", Value: col.Name()}, {Key: "filter", Value: filter}}, "executionStats")
+	if err != nil {
+		return nil, err
+	}
+	deleted, err := col.DeleteMany(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	return bson.D{{Key: "docs", Value: docs}, {Key: "found", Value: found}, {Key: "count", Value: n},
+		{Key: "plan", Value: explainExtractCritical(doc)}, {Key: "deleted", Value: deleted.DeletedCount}}, nil
+}
+
+func plannerIndexes(ctx context.Context, col *mongo.Collection, docs []interface{}, sparse, plain bson.D) error {
+	if _, err := col.InsertMany(ctx, docs); err != nil {
+		return err
+	}
+	_, err := col.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: sparse, Options: options.Index().SetName("a_sparse").SetSparse(true)},
+		{Keys: plain, Options: options.Index().SetName("b_plain")},
+	})
+	return err
+}
+
+// TestPlannerChoice_LongTrial: each plan of a trial, and the trial of each $or
+// branch, does up to 10,000 works, so one decided late still picks the index
+// that holds every match. A branch is tried with the command's sort: one done
+// in memory returns nothing until its scan ends, which the sparse index's does
+// first.
+func TestPlannerChoice_LongTrial(t *testing.T) {
+	const total = 14990
+	setup := func(ctx context.Context, col *mongo.Collection) error {
+		var docs []interface{}
+		for i := int32(0); i < total; i++ {
+			d := bson.D{{Key: "_id", Value: i}, {Key: "b", Value: i}}
+			if i%3 != 0 {
+				d = append(d, bson.E{Key: "s", Value: total - i})
+			}
+			if i >= 5200 && i < 5650 {
+				d = append(d, bson.E{Key: "z", Value: (i - 5200) / 150})
+			}
+			docs = append(docs, d)
+		}
+		return plannerIndexes(ctx, col, docs, bson.D{{Key: "s", Value: 1}}, bson.D{{Key: "b", Value: 1}})
+	}
+	branch := func(z int) bson.D {
+		return bson.D{plannerOps("s", bson.E{Key: "$gte", Value: primitive.MinKey{}}), plannerOps("b", bson.E{Key: "$gte", Value: 0}), {Key: "z", Value: z}}
+	}
+	branches := bson.D{plannerOr(branch(0), branch(1), branch(2))}
+	inMemory := bson.D{{Key: "z", Value: 1}, {Key: "_id", Value: 1}}
+	for _, tc := range []struct {
+		name   string
+		filter bson.D
+		sort   bson.D
+	}{
+		{"one_filter", branch(1), bson.D{}},
+		{"one_filter_sorted", branch(1), inMemory},
+		{"branches", branches, bson.D{}},
+		{"branches_sorted", branches, inMemory},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness.PairTest(t, harness.TestCase{
+				Name:      "PlannerChoice_LongTrial_" + tc.name,
+				Support:   harness.DumboDBFull,
+				Clustered: true,
+				Setup:     setup,
+				Run: func(ctx context.Context, col *mongo.Collection) (interface{}, error) {
+					cur, err := col.Find(ctx, tc.filter, options.Find().SetSort(tc.sort).SetProjection(bson.D{{Key: "_id", Value: 1}}))
+					if err != nil {
+						return nil, err
+					}
+					var docs []struct {
+						ID int32 `bson:"_id"`
+					}
+					if err := cur.All(ctx, &docs); err != nil {
+						return nil, err
+					}
+					ids := make([]int, len(docs))
+					for i, d := range docs {
+						ids[i] = int(d.ID)
+					}
+					sort.Ints(ids)
+					n, err := col.CountDocuments(ctx, tc.filter)
+					if err != nil {
+						return nil, err
+					}
+					deleted, err := col.DeleteMany(ctx, tc.filter)
+					if err != nil {
+						return nil, err
+					}
+					return bson.D{{Key: "ids", Value: ids}, {Key: "count", Value: n}, {Key: "deleted", Value: deleted.DeletedCount}}, nil
+				},
+			})
+		})
+	}
+}
+
+// TestPlannerChoice_CompoundAfterMinKey: a compound index bounds the fields
+// after one a MinKey bound leaves open, skipping between the values of that
+// one, so it beats a sparse index that leaves documents out. Which keys a scan
+// meets first depends on the directions of the index.
+func TestPlannerChoice_CompoundAfterMinKey(t *testing.T) {
+	setup := func(a, e int) func(ctx context.Context, col *mongo.Collection) error {
+		return func(ctx context.Context, col *mongo.Collection) error {
+			var docs []interface{}
+			for i := int32(0); i < 600; i++ {
+				d := bson.D{{Key: "_id", Value: i}, {Key: "k", Value: i % 5}}
+				if i%4 != 0 {
+					d = append(d, bson.E{Key: "a", Value: i % 9})
+				}
+				if i%5 != 0 {
+					d = append(d, bson.E{Key: "e", Value: i % 7})
+				}
+				docs = append(docs, d)
+			}
+			return plannerIndexes(ctx, col, docs, bson.D{{Key: "a", Value: 1}}, bson.D{{Key: "a", Value: a}, {Key: "e", Value: e}})
+		}
+	}
+	min := plannerOps("a", bson.E{Key: "$gte", Value: primitive.MinKey{}})
+	for _, tc := range []struct {
+		name   string
+		filter bson.D
+	}{
+		{"equality", bson.D{min, {Key: "e", Value: 3}}},
+		{"range", bson.D{min, plannerOps("e", bson.E{Key: "$gt", Value: 2})}},
+		{"two_sided_range", bson.D{min, plannerOps("e", bson.E{Key: "$gt", Value: 1}, bson.E{Key: "$lt", Value: 5})}},
+		{"in", bson.D{min, plannerOps("e", bson.E{Key: "$in", Value: bson.A{1, 4}})}},
+		{"in_null", bson.D{min, plannerOps("e", bson.E{Key: "$in", Value: bson.A{nil, 2}})}},
+		{"ne", bson.D{min, plannerOps("e", bson.E{Key: "$ne", Value: 3})}},
+		{"nin", bson.D{min, plannerOps("e", bson.E{Key: "$nin", Value: bson.A{1, 4}})}},
+		{"not", bson.D{min, plannerOps("e", bson.E{Key: "$not", Value: bson.D{{Key: "$gt", Value: 3}}})}},
+		{"null", bson.D{min, {Key: "e", Value: nil}}},
+		{"not_null", bson.D{min, plannerOps("e", bson.E{Key: "$ne", Value: nil})}},
+		{"exists", bson.D{min, plannerOps("e", bson.E{Key: "$exists", Value: true})}},
+		{"not_exists", bson.D{min, plannerOps("e", bson.E{Key: "$exists", Value: false})}},
+		{"no_match", bson.D{min, {Key: "e", Value: 77}}},
+		{"inside_and", bson.D{{Key: "$and", Value: bson.A{bson.D{plannerOps("e", bson.E{Key: "$exists", Value: false})}}}, min}},
+		{"beside_or", bson.D{min, plannerOr(plannerEq("e", 1), plannerEq("k", 2))}},
+		{"every_key", bson.D{min, plannerOps("e", bson.E{Key: "$lte", Value: primitive.MaxKey{}})}},
+	} {
+		for _, dir := range [][2]int{{-1, 1}, {1, -1}, {1, 1}} {
+			name := fmt.Sprintf("%s_%d_%d", tc.name, dir[0], dir[1])
+			t.Run(name, func(t *testing.T) {
+				harness.PairTest(t, harness.TestCase{
+					Name:      "PlannerChoice_CompoundAfterMinKey_" + name,
+					Support:   harness.DumboDBFull,
+					Clustered: true,
+					Setup:     setup(dir[0], dir[1]),
+					Run: func(ctx context.Context, col *mongo.Collection) (interface{}, error) {
+						byID, err := cluFindDocs(tc.filter, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}).SetLimit(5))(ctx, col)
+						if err != nil {
+							return nil, err
+						}
+						reads, err := plannerReads(ctx, col, tc.filter)
+						return bson.D{{Key: "by_id", Value: byID}, {Key: "reads", Value: reads}}, err
+					},
+				})
+			})
+		}
+	}
+}
+
+// TestPlannerChoice_FindAndModifySort: the sort of a findAndModify, which it
+// runs with a limit of one, takes part in choosing its plan, and so in which
+// document it modifies.
+func TestPlannerChoice_FindAndModifySort(t *testing.T) {
+	setup := func(ctx context.Context, col *mongo.Collection) error {
+		var docs []interface{}
+		for i := int32(0); i < 300; i++ {
+			d := bson.D{{Key: "_id", Value: i}}
+			if i%4 != 0 {
+				d = append(d, bson.E{Key: "a", Value: (i * 7) % 311})
+			}
+			if i%5 != 0 {
+				d = append(d, bson.E{Key: "b", Value: (i * 11) % 307})
+			}
+			docs = append(docs, d)
+		}
+		return plannerIndexes(ctx, col, docs, bson.D{{Key: "a", Value: 1}}, bson.D{{Key: "b", Value: 1}})
+	}
+	min := plannerOps("a", bson.E{Key: "$gte", Value: primitive.MinKey{}})
+	harness.PairTest(t, harness.TestCase{
+		Name:      "PlannerChoice_FindAndModifySort",
+		Support:   harness.DumboDBFull,
+		Clustered: true,
+		Setup:     setup,
+		Run: func(ctx context.Context, col *mongo.Collection) (interface{}, error) {
+			var out bson.A
+			for _, filter := range []bson.D{
+				{min, plannerOps("b", bson.E{Key: "$gte", Value: 0})},
+				{min, plannerOps("b", bson.E{Key: "$gt", Value: 150})},
+				{min, {Key: "b", Value: nil}},
+			} {
+				for _, sort := range []bson.D{
+					{{Key: "_id", Value: 1}}, {{Key: "_id", Value: -1}}, {{Key: "a", Value: 1}, {Key: "_id", Value: 1}},
+					{{Key: "a", Value: -1}}, {{Key: "b", Value: -1}, {Key: "_id", Value: 1}},
+				} {
+					var doc bson.D
+					err := col.FindOneAndUpdate(ctx, filter, bson.D{{Key: "$inc", Value: bson.D{{Key: "x", Value: 1}}}}, options.FindOneAndUpdate().SetSort(sort)).Decode(&doc)
+					if err != nil && err != mongo.ErrNoDocuments {
+						return nil, err
+					}
+					out = append(out, bson.D{{Key: "filter", Value: filter}, {Key: "sort", Value: sort}, {Key: "doc", Value: doc}})
+				}
+			}
+			return out, nil
+		},
+	})
+}
+
+// TestPlannerChoice_LateExprError: a trial gives each plan 10,000 works, and
+// raises the error of a document that only the losing plan reads, however late.
+func TestPlannerChoice_LateExprError(t *testing.T) {
+	for _, position := range []int32{700, 6000} {
+		name := fmt.Sprint(position)
+		t.Run(name, func(t *testing.T) {
+			harness.PairTest(t, harness.TestCase{
+				Name:      "PlannerChoice_LateExprError_" + name,
+				Support:   harness.DumboDBFull,
+				Clustered: true,
+				Setup: func(ctx context.Context, col *mongo.Collection) error {
+					var docs []interface{}
+					for i := int32(0); i < 20000; i++ {
+						d := bson.D{{Key: "_id", Value: i}, {Key: "b", Value: i}, {Key: "a", Value: i - 10000}, {Key: "t", Value: 1}}
+						if i == position {
+							d[3].Value = "bad"
+						}
+						docs = append(docs, d)
+					}
+					if _, err := col.InsertMany(ctx, docs); err != nil {
+						return err
+					}
+					if err := createIndex(ctx, col, bson.D{{Key: "a", Value: 1}}); err != nil {
+						return err
+					}
+					return createIndex(ctx, col, bson.D{{Key: "b", Value: 1}})
+				},
+				Run: cluFindDocs(bson.D{plannerOps("a", bson.E{Key: "$gte", Value: 0}), plannerOps("b", bson.E{Key: "$gte", Value: 0}),
+					{Key: "$expr", Value: bson.D{{Key: "$eq", Value: bson.A{bson.D{{Key: "$add", Value: bson.A{"$t", 1}}}, 77}}}}}),
+			})
+		})
 	}
 }
 
