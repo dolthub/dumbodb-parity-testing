@@ -576,6 +576,37 @@ func TestClustered_ExplainShapes(t *testing.T) {
 	}
 }
 
+// TestClustered_SparseIn: an _id $in scans from its least value to its
+// greatest, however far apart they are.
+func TestClustered_SparseIn(t *testing.T) {
+	filter := bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: bson.A{int32(190), int32(3), int64(3), 50.5, 100.0}}}}}
+	for _, tc := range []struct {
+		name string
+		dir  int32
+	}{
+		{"ascending", 1},
+		{"descending", -1},
+	} {
+		sort := bson.D{{Key: "_id", Value: tc.dir}}
+		t.Run(tc.name, func(t *testing.T) {
+			harness.PairTest(t, harness.TestCase{
+				Name:      "Clustered_SparseIn_find_" + tc.name,
+				Support:   harness.DumboDBFull,
+				Clustered: true,
+				Setup:     cluInsertIDs(cluIntIDs(200)),
+				Run:       cluFindDocs(filter, options.Find().SetSort(sort)),
+			})
+			harness.PairTest(t, harness.TestCase{
+				Name:      "Clustered_SparseIn_explain_" + tc.name,
+				Support:   harness.DumboDBFull,
+				Clustered: true,
+				Setup:     cluInsertIDs(cluIntIDs(200)),
+				Run:       cluExplain(cluFindCmd(filter, bson.E{Key: "sort", Value: sort}), "executionStats"),
+			})
+		})
+	}
+}
+
 // TestClustered_ExplainBrackets covers where a clustered scan of an _id range
 // starts and stops among _ids of other types, and how it competes with a
 // secondary index.

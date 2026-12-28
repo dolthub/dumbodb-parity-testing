@@ -653,6 +653,60 @@ func TestOr_EmptyIn(t *testing.T) {
 	}
 }
 
+// TestExplainPlan_OrBesidePredicates: an $or keeps its union of index scans
+// when other predicates sit beside it (dolthub/dumbodb#369), without the
+// SUBPLAN of a lone $or.
+func TestExplainPlan_OrBesidePredicates(t *testing.T) {
+	setup := func(ctx context.Context, col *mongo.Collection) error {
+		docs := make([]interface{}, 0, 10000)
+		for i := 0; i < 10000; i++ {
+			docs = append(docs, bson.D{{Key: "_id", Value: int32(i)}, {Key: "type", Value: int32(i % 10)}, {Key: "kind", Value: int32(i % 4)},
+				{Key: "item", Value: int32(i % 500)}, {Key: "source", Value: int32(i % 700)}})
+		}
+		if _, err := col.InsertMany(ctx, docs); err != nil {
+			return err
+		}
+		for _, field := range []string{"item", "source", "kind"} {
+			if err := createIndex(ctx, col, bson.D{{Key: field, Value: 1}}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	in := func(field string, vals ...interface{}) bson.D {
+		return bson.D{{Key: field, Value: bson.D{{Key: "$in", Value: bson.A(vals)}}}}
+	}
+	eq := func(field string, v int32) bson.D { return bson.D{{Key: field, Value: v}} }
+	or := func(branches ...interface{}) bson.E { return bson.E{Key: "$or", Value: bson.A(branches)} }
+	union := or(in("item", int32(10), int32(20)), in("source", int32(10), int32(20)))
+	typ := bson.E{Key: "type", Value: int32(0)}
+	cases := []struct {
+		name   string
+		filter bson.D
+		extra  []bson.E
+	}{
+		{"unindexed_sibling", bson.D{typ, union}, nil},
+		{"or_first", bson.D{union, typ}, nil},
+		{"range_sibling", bson.D{{Key: "type", Value: bson.D{{Key: "$lt", Value: int32(5)}}}, union}, nil},
+		{"unindexed_sort", bson.D{typ, union}, []bson.E{{Key: "sort", Value: bson.D{{Key: "type", Value: 1}}}}},
+		{"equalities_on_one_field", bson.D{typ, or(eq("item", 10), eq("item", 20))}, nil},
+		{"branch_without_index", bson.D{typ, or(eq("item", 10), eq("other", 20))}, nil},
+		{"wider_indexed_sibling", bson.D{{Key: "kind", Value: int32(2)}, union}, nil},
+		{"narrower_indexed_sibling", bson.D{{Key: "item", Value: int32(10)}, or(eq("kind", 2), eq("source", 10))}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			harness.PairTest(t, harness.TestCase{
+				Name:      "ExplainPlan_OrBesidePredicates_" + tc.name,
+				Support:   harness.DumboDBFull,
+				Clustered: true,
+				Setup:     setup,
+				Run:       cluExplain(cluFindCmd(tc.filter, tc.extra...), "executionStats"),
+			})
+		})
+	}
+}
+
 // TestExplainPlan_SortMergeScanLimit: an $in on a compound index's leading
 // field, sorted on its second, merges up to 200 scans; more sort in memory.
 func TestExplainPlan_SortMergeScanLimit(t *testing.T) {
